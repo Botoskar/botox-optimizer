@@ -14,6 +14,9 @@ use std::time::{Duration, Instant};
 
 /// Procesos de PowerShell vivos, para poder cancelarlos desde la consola.
 static PS_PIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// Secuencia de scripts: los 4 grupos de chequeo corren a la vez y en el mismo tick del reloj
+/// (SystemTime::now no distingue menos de ~1 ms), así que nanos solo no alcanza para nombrar el .ps1.
+static SCRIPT_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Cambia cuando el usuario cancela: cada trabajo compara su generación al terminar.
 static CANCEL_GEN: AtomicU64 = AtomicU64::new(0);
 
@@ -297,7 +300,8 @@ pub fn run_ps_with(prelude: &str, script: &str, log: &Log, timeout: Duration, en
         Err(e) => return fail(e),
     };
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    let file = dir.join(format!("botox-{}-{nanos:x}.ps1", std::process::id()));
+    let seq = SCRIPT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file = dir.join(format!("botox-{}-{nanos:x}-{seq:x}.ps1", std::process::id()));
     // BOM: PowerShell 5.1 lee el archivo como UTF-8 solo si lo trae.
     let body = format!("\u{feff}{prelude}\ntry {{\n{script}\n}} catch {{ Write-Output ('{ERR_TAG}' + $_.Exception.Message); exit 1 }}");
     // create_new: nunca se escribe encima de un archivo que ya estaba (y que podría haber plantado otro).
@@ -433,8 +437,14 @@ pub fn check_all_ps(cat: &Catalog) -> (HashMap<String, bool>, HashSet<String>) {
             .iter()
             .map(|script| {
                 s.spawn(move || {
-                    let out = run_ps_with(&cat.prelude, &format!("{script}$r | ConvertTo-Json -Compress"), &Log(None), T_CHECK, &[]).out;
+                    let script = format!("{script}$r | ConvertTo-Json -Compress");
+                    // Un grupo que no corre no debe quedar como "todo apagado": se reintenta una vez.
+                    let mut res = run_ps_with(&cat.prelude, &script, &Log(None), T_CHECK, &[]);
+                    if !res.ok && !res.out.contains('{') {
+                        res = run_ps_with(&cat.prelude, &script, &Log(None), T_CHECK, &[]);
+                    }
                     // Un chequeo que devuelve algo raro (lista, vacío) cuenta como "no aplicado" en vez de tirar todo el grupo.
+                    let out = res.out;
                     let map: HashMap<String, serde_json::Value> = out.find('{').and_then(|i| serde_json::from_str(&out[i..]).ok()).unwrap_or_default();
                     map
                 })

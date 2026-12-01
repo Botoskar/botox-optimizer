@@ -1,7 +1,7 @@
 // Compara el escáner nativo (WMI) con el de PowerShell, campo por campo. Solo lectura.
 // Uso: node tools/parity-scan.js [ruta al .exe]   (con o sin administrador; el .exe de admin hay que lanzarlo elevado)
 const { spawnSync } = require('child_process');
-const exe = process.argv[2] || 'R:\\target\\release\\botox-optimizer.exe';
+const exe = process.argv[2] || 'R:\\target\\release\\botox-optimizer.exe'; // R: es el subst que crea cargo.cmd
 
 function run(args) {
   const t0 = Date.now();

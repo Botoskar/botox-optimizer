@@ -420,7 +420,15 @@ impl App {
                     });
                 };
                 stat(&mut c[0], "CPU", st.cpu, GREEN, format!("{} hilos", n(&spec["cpu"]["threads"])));
-                stat(&mut c[1], "GPU", st.gpu.map(|g| g.0), BLUE, st.gpu.map_or("Sin datos".into(), |g| format!("{}°C · VRAM {}%", g.2, g.1)));
+                let gpu_txt = match st.gpu.as_ref().map(|g| (g.temp, g.vram, g.util)) {
+                    Some((Some(t), Some(v), _)) => format!("{t}°C · VRAM {v}%"),
+                    Some((Some(t), None, _)) => format!("{t}°C"),
+                    Some((None, Some(v), _)) => format!("VRAM {v}%"),
+                    // AMD/Intel: los contadores de Windows solo dan el uso del motor 3D.
+                    Some((None, None, u)) => format!("{u}% de uso"),
+                    None => "Sin datos".into(),
+                };
+                stat(&mut c[1], "GPU", st.gpu.as_ref().map(|g| g.util), BLUE, gpu_txt);
                 stat(&mut c[2], "RAM", Some(st.ram), ACCENT, format!("{:.1} / {} GB", st.ram_used_gb, f.ram_gb));
             });
             ui.add_space(14.0);
@@ -654,6 +662,10 @@ impl App {
             ui.memory_mut(|m| m.request_focus(id));
         }
         let focused = ui.memory(|m| m.has_focus(id));
+        // Esc limpia la búsqueda también mientras se escribe: el TextEdit se queda con la tecla si llega después.
+        if focused && !self.query.is_empty() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.query.clear();
+        }
         egui::Frame::new().fill(CARD).stroke(Stroke::new(1.0_f32, if focused { ACCENT } else { LINE })).corner_radius(10).inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
             // De derecha a izquierda (sigue al encabezado): primero la X, después el texto, después la lupa.
             ui.allocate_ui_with_layout(Vec2::new(272.0, 20.0), Layout::right_to_left(Align::Center), |ui| {

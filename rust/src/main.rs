@@ -260,8 +260,10 @@ fn main() -> eframe::Result {
         .with_min_inner_size([MIN_W * z, MIN_H * z])
         .with_icon(icon)
         .with_maximized(saved.maximized);
-    // Abre donde quedó la última vez (si no estaba minimizada fuera de pantalla).
+    // Abre donde quedó la última vez (si no estaba minimizada fuera de pantalla). Recortada al área de trabajo
+    // visible: si cambió la resolución o se desconectó un monitor, la consola de abajo quedaba inalcanzable.
     if let Some([x, y, w, h]) = saved.win.filter(|w| w[0] > -2000.0 && w[1] > -2000.0) {
+        let [x, y, w, h] = win::clamp_to_work_area([x, y, w, h]);
         vp = vp.with_position([x, y]).with_inner_size([w, h]);
     }
     let opts = eframe::NativeOptions { viewport: vp, ..Default::default() };
