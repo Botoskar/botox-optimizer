@@ -191,6 +191,61 @@ pub fn nvidia_smi() -> Option<PathBuf> {
     b.is_file().then_some(b)
 }
 
+/// Uso de la GPU (motor 3D) con los contadores de rendimiento de Windows: sirve para cualquier placa
+/// (AMD, Intel o una NVIDIA sin nvidia-smi). Es lo mismo que mide el Administrador de tareas.
+/// Toma dos muestras seguidas: el contador es una tasa y necesita un intervalo entre ellas.
+pub fn gpu_util_pdh() -> Option<u32> {
+    #[link(name = "pdh")]
+    extern "system" {
+        fn PdhOpenQueryW(source: *const u16, userdata: usize, query: *mut *mut c_void) -> u32;
+        fn PdhAddCounterW(query: *mut c_void, path: *const u16, userdata: usize, counter: *mut *mut c_void) -> u32;
+        fn PdhCollectQueryData(query: *mut c_void) -> u32;
+        fn PdhCloseQuery(query: *mut c_void) -> u32;
+        // Devuelve cuántos bytes hacen falta en `size` cuando falta lugar (PDH_MORE_DATA).
+        fn PdhGetFormattedCounterArrayW(counter: *mut c_void, format: u32, size: *mut u32, items: *mut u32, buffer: *mut u8) -> u32;
+    }
+    // PDH_FMT_DOUBLE. Cada item es (nombre LPWSTR, unión de 8 bytes: estado u32 + valor f64).
+    const FMT_DOUBLE: u32 = 0x200;
+    const MORE_DATA: u32 = 0x8000_07D2;
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let path = wide(r"\GPU Engine(*engtype_3D)\Utilization Percentage");
+    let ok = |c: u32| c == 0;
+    let (mut query, mut counter) = (std::ptr::null_mut(), std::ptr::null_mut());
+    if !ok(unsafe { PdhOpenQueryW(std::ptr::null(), 0, &mut query) }) {
+        return None;
+    }
+    let mut result = None;
+    if ok(unsafe { PdhAddCounterW(query, path.as_ptr(), 0, &mut counter) }) && ok(unsafe { PdhCollectQueryData(query) }) {
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        if ok(unsafe { PdhCollectQueryData(query) }) {
+            // Primero sin buffer: PDH dice cuánto hay que pedir.
+            let mut size = 0u32;
+            let mut items = 0u32;
+            let e1 = unsafe { PdhGetFormattedCounterArrayW(counter, FMT_DOUBLE, &mut size, &mut items, std::ptr::null_mut()) };
+            if e1 == MORE_DATA && size > 0 {
+                let mut buf = vec![0u8; size as usize];
+                let e2 = unsafe { PdhGetFormattedCounterArrayW(counter, FMT_DOUBLE, &mut size, &mut items, buf.as_mut_ptr()) };
+                if ok(e2) {
+                    // Cada item ocupa 24 bytes en 64 bits: 8 del nombre (LPWSTR, apunta afuera del array) +
+                    // CStatus u32 con 4 de relleno + el valor f64. Se suman las instancias del motor 3D.
+                    let item = std::mem::size_of::<[*mut u16; 3]>();
+                    let mut sum = 0f64;
+                    for i in 0..items as usize {
+                        let at = buf[i * item..(i + 1) * item].as_ptr();
+                        let (status, val) = unsafe { (std::ptr::read_unaligned(at.add(8) as *const u32), std::ptr::read_unaligned(at.add(16) as *const f64)) };
+                        if status == 0 && val.is_finite() {
+                            sum += val;
+                        }
+                    }
+                    result = Some(sum.round().clamp(0.0, 100.0) as u32);
+                }
+            }
+        }
+    }
+    unsafe { PdhCloseQuery(query) };
+    result
+}
+
 /// Un junction o symlink en ProgramData permitiría redirigir escrituras elevadas a otra carpeta.
 pub fn is_reparse_point(p: &Path) -> bool {
     std::fs::symlink_metadata(p).map(|m| m.file_attributes() & 0x0000_0400 != 0).unwrap_or(false)
@@ -389,6 +444,55 @@ extern "system" {
     fn SetForegroundWindow(hwnd: isize) -> i32;
     fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
     fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, kind: u32) -> i32;
+    fn MonitorFromPoint(p: Point, flags: u32) -> isize;
+    fn GetMonitorInfoW(hmon: isize, info: *mut MonitorInfo) -> i32;
+}
+
+#[repr(C)]
+struct Point { x: i32, y: i32 }
+
+#[repr(C)]
+#[derive(Default)]
+struct Rect { l: i32, t: i32, r: i32, b: i32 }
+
+#[repr(C)]
+struct MonitorInfo { cb: u32, monitor: Rect, work: Rect, flags: u32 }
+
+/// Área de trabajo (sin la barra de tareas) del monitor más cercano a un punto. None si falla.
+fn work_area_near(x: f32, y: f32) -> Option<[f32; 4]> {
+    let hmon = unsafe { MonitorFromPoint(Point { x: x as i32, y: y as i32 }, 2) }; // 2 = MONITOR_DEFAULTTONEAREST
+    if hmon == 0 {
+        return None;
+    }
+    let mut info = MonitorInfo { cb: std::mem::size_of::<MonitorInfo>() as u32, monitor: Rect::default(), work: Rect::default(), flags: 0 };
+    if unsafe { GetMonitorInfoW(hmon, &mut info) } == 0 {
+        return None;
+    }
+    let w = &info.work;
+    Some([w.l as f32, w.t as f32, w.r as f32, w.b as f32])
+}
+
+/// Recorta la ventana guardada a un área [izq, arriba, der, abajo]: entra entera y con el título
+/// a la vista, para que la consola de abajo (y todo lo demás) quede al alcance del mouse.
+/// Si puede, conserva el tamaño que el usuario eligió (la mueve); solo se achica si no entra de ninguna manera.
+/// La posición es del marco pero el alto guardado es del cliente: se reserva el título y los bordes (~48 px).
+fn clamp_into([x, y, w, h]: [f32; 4], area: [f32; 4]) -> [f32; 4] {
+    let [l, t, r, b] = area;
+    let (w, h) = (w.min(r - l), h.min(b - t));
+    let (x_max, y_max) = (r - 120.0, b - 48.0);
+    // Cubre todo el área: ancla a la esquina. Si no, con 120 px adentro en horizontal alcanza (título + barra).
+    let x = if w >= r - l { l } else { x.clamp((l - w + 120.0).min(x_max), x_max) };
+    let y = if h >= y_max - t { t } else { y.clamp(t, y_max - h) };
+    // Y nunca más grande que lo que queda de pantalla desde esa posición.
+    [x, y, w.min(r - x), h.min(y_max - y)]
+}
+
+/// La ventana vuelve donde estaba, pero adentro del área de trabajo visible del monitor que le
+/// corresponde: si cambió la resolución o se desconectó una pantalla, la barra de la consola
+/// (que va abajo) podía quedar fuera de la pantalla, sin acceso con el mouse.
+pub fn clamp_to_work_area(win: [f32; 4]) -> [f32; 4] {
+    let [x, y, w, h] = win;
+    work_area_near(x + w / 2.0, y + h / 2.0).map_or(win, |area| clamp_into(win, area))
 }
 
 fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
@@ -445,6 +549,22 @@ pub fn test_env(_k: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Cambió la resolución o se desconectó un monitor: la ventana guardada vuelve a quedar entera dentro del
+    /// área de trabajo, con el título a la vista y la consola de abajo al alcance del mouse.
+    #[test]
+    fn la_ventana_guardada_vuelve_a_dentro_del_area_visible() {
+        let area = [0.0, 0.0, 1920.0, 1032.0]; // monitor 1080 con barra de tareas
+        // La posición real de esta PC en la revisión: 53 px más abajo del borde inferior. Se sube para que entre entera.
+        let [x, y, w, h] = clamp_into([234.0, 234.0, 1356.0, 899.0], area);
+        assert_eq!([x, y, w, h], [234.0, 85.0, 1356.0, 899.0], "misma ventana, subida hasta que el cliente (sin título) quede dentro");
+        // Una ventana gigante no puede salirse por ningún lado.
+        let [x, y, w, h] = clamp_into([-800.0, -500.0, 2500.0, 1500.0], area);
+        assert!((x - area[0]).abs() < f32::EPSILON && (y - area[1]).abs() < f32::EPSILON, "ancla a la esquina: {x},{y}");
+        assert_eq!((w, h), (1920.0, 984.0), "tamaño máximo = área menos el título");
+        // Una normal que ya está adentro no se toca.
+        assert_eq!(clamp_into([100.0, 50.0, 1200.0, 800.0], area), [100.0, 50.0, 1200.0, 800.0]);
+    }
 
     /// Los respaldos tienen que seguir legibles para un administrador después de endurecer la carpeta, y los que dejó
     /// la versión con `/T` (sin ningún permiso) se reparan. Necesita admin: corre en la CI de GitHub (que es admin) y

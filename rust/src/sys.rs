@@ -223,8 +223,16 @@ pub struct Stats {
     pub cpu: Option<u32>,
     pub ram: u32,
     pub ram_used_gb: f32,
-    /// (uso %, VRAM %, temperatura °C). Solo NVIDIA, vía nvidia-smi.
-    pub gpu: Option<(u32, u32, u32)>,
+    /// Uso en vivo de la GPU: con NVIDIA nvidia-smi da todo (uso, VRAM y temperatura); en las demás placas
+    /// (y NVIDIA sin nvidia-smi) los contadores de Windows dan el uso del motor 3D, sin VRAM ni temperatura.
+    pub gpu: Option<GpuStat>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GpuStat {
+    pub util: u32,
+    pub vram: Option<u32>,
+    pub temp: Option<u32>,
 }
 
 pub fn stats(prev: (u64, u64)) -> (Stats, (u64, u64)) {
@@ -241,9 +249,14 @@ pub fn stats(prev: (u64, u64)) -> (Stats, (u64, u64)) {
             .and_then(|o| {
                 let text = String::from_utf8_lossy(&o.stdout).into_owned();
                 let v: Vec<f32> = text.lines().next()?.split(',').filter_map(|x| x.trim().parse().ok()).collect();
-                (v.len() == 4 && v[2] > 0.0).then(|| (v[0] as u32, (100.0 * v[1] / v[2]).round() as u32, v[3] as u32))
+                (v.len() == 4 && v[2] > 0.0).then(|| GpuStat { util: v[0] as u32, vram: Some((100.0 * v[1] / v[2]).round() as u32), temp: Some(v[3] as u32) })
             })
     });
+    // Sin nvidia-smi (AMD, Intel, NVIDIA raro): los contadores de Windows igual dan el uso del motor 3D.
+    let gpu = match gpu {
+        Some(g) => Some(g),
+        None => win::gpu_util_pdh().map(|util| GpuStat { util, vram: None, temp: None }),
+    };
     (Stats { cpu, ram: m.load, ram_used_gb: (m.total - m.avail) as f32 / (1u64 << 30) as f32, gpu }, now)
 }
 
@@ -375,5 +388,19 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(120));
         let (s, _) = stats(t0);
         assert!(s.cpu.is_some_and(|c| c <= 100) && s.ram > 0 && s.ram <= 100 && s.ram_used_gb > 0.5, "{s:?}");
+        // La GPU de esta máquina (o la que la CI tenga) contesta con un uso válido.
+        if let Some(g) = &s.gpu {
+            assert!(g.util <= 100, "{g:?}");
+            assert!(g.vram.is_some_and(|v| v <= 100) && g.temp.is_some_and(|t| (30..=110).contains(&t)) || (g.vram.is_none() && g.temp.is_none()), "{g:?}");
+        }
+    }
+
+    /// En una PC sin nvidia-smi (AMD, Intel) los contadores de Windows igual tienen que dar el uso del motor 3D.
+    #[test]
+    fn uso_de_gpu_por_contadores() {
+        // En una máquina con GPU el contador existe; sin GPU (CI sin placa) devuelve None y también vale.
+        if let Some(u) = win::gpu_util_pdh() {
+            assert!(u <= 100, "uso {u}");
+        }
     }
 }
